@@ -3,5 +3,5 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="MorseLighter/MorseLighter.vcxproj" />
+  <Project Path="MorseLighter/MorseLighter.vcxproj" Id="c4df6403-7be9-456d-94d7-3a1679889a7c" />
 </Solution>
