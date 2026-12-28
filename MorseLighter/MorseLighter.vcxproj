@@ -139,6 +139,7 @@
     </Manifest>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="Transmission.h" />
     <ClCompile Include="main.cxx" />
   </ItemGroup>
   <ItemGroup>

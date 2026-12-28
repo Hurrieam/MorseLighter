@@ -1,214 +1,394 @@
-#include <windows.h>
+﻿#include <windows.h>
 #include <commdlg.h>
-#include <process.h>
-#include <stdio.h>
+#include <string>
+#include <fstream>
+#include <cwctype>
+#include "Transmission.h"
 
-#pragma comment(linker, "/subsystem:windows")
 #pragma comment(lib, "comdlg32.lib")
 
-#define ID_M_OPEN      1001
-#define ID_M_SAVE      1002
-#define ID_M_EXIT      1003
-#define ID_BTN_TOGGLE  2001
-#define ID_EDIT_TEXT   3001
+namespace {
+constexpr int Open = 1001, Save = 1002, Exit = 1003, Toggle = 2001, Editor = 3001;
+constexpr COLORREF Background = RGB(16,24,39), Surface = RGB(28,41,60);
+constexpr COLORREF Mint = RGB(101,235,197), White = RGB(240,246,255), Muted = RGB(169,189,212);
+HWND edit, toggle;
+HFONT editorFont;
+HBRUSH editorBrush;
+bool dirty = false, playing = false, lit = false, preparing = false;
+std::wstring name = L"未命名", message;
+size_t position = 0, symbol = 0;
+constexpr BYTE keys[]{VK_CAPITAL, VK_NUMLOCK, VK_SCROLL};
+bool snapshot[3]{};
 
-const int UNIT = 150;
-HWND hEditText, hBtnToggle;
-volatile bool isPlaying = false;
-bool isDirty = false;
-wchar_t currentFileName[MAX_PATH] = L"Untitled";
-
-// 记录发报那一刻的状态
-bool snapCaps, snapNum, snapScroll;
-
-// --- 物理灯光控制 ---
-
-void SetLightState(BYTE vk, bool on) {
-    bool current = (GetKeyState(vk) & 0x0001) != 0;
-    if (current != on) {
-        keybd_event(vk, 0x45, KEYEVENTF_EXTENDEDKEY, 0);
-        keybd_event(vk, 0x45, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
-    }
+inline void Panel(HDC dc, RECT r, COLORREF color, int radius = 12) {
+	auto brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+	auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
+	SetDCBrushColor(dc, color);
+	RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, radius * 2, radius * 2);
+	SelectObject(dc, pen);
+	SelectObject(dc, brush);
 }
 
-// 拍照：记录当前瞬间的灯光状态
-void SnapshotLights() {
-    snapCaps = (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
-    snapNum = (GetKeyState(VK_NUMLOCK) & 0x0001) != 0;
-    snapScroll = (GetKeyState(VK_SCROLL) & 0x0001) != 0;
+inline void Label(HDC dc, RECT r, const std::wstring& text, int size, COLORREF color,
+	UINT align = DT_CENTER, int weight = FW_SEMIBOLD, LPCWSTR face = L"Microsoft YaHei UI") {
+	HFONT font = CreateFontW(-size, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+		0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
+	auto old = SelectObject(dc, font);
+	SetTextColor(dc, color);
+	SetBkMode(dc, TRANSPARENT);
+	DrawTextW(dc, text.c_str(), -1, &r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+	SelectObject(dc, old);
+	DeleteObject(font);
 }
 
-// 还原：恢复到拍照时的状态
-void RestoreSnapshot() {
-    SetLightState(VK_CAPITAL, snapCaps);
-    SetLightState(VK_NUMLOCK, snapNum);
-    SetLightState(VK_SCROLL, snapScroll);
+template<typename Draw>
+void PaintWindow(HWND window, Draw draw) {
+	RECT r;
+	GetClientRect(window, &r);
+	PAINTSTRUCT ps;
+	HDC dc = BeginPaint(window, &ps);
+	HDC buffer = CreateCompatibleDC(dc);
+	HBITMAP bitmap = CreateCompatibleBitmap(dc, r.right, r.bottom);
+	auto old = SelectObject(buffer, bitmap);
+	if (old) {
+		draw(buffer, r);
+		BitBlt(dc, 0, 0, r.right, r.bottom, buffer, 0, 0, SRCCOPY);
+		SelectObject(buffer, old);
+	} else draw(dc, r);
+	DeleteObject(bitmap);
+	DeleteDC(buffer);
+	EndPaint(window, &ps);
 }
 
-void AllOff() {
-    SetLightState(VK_CAPITAL, false);
-    SetLightState(VK_NUMLOCK, false);
-    SetLightState(VK_SCROLL, false);
+// Write beside the destination so a failed save never truncates the old file.
+static bool ReplaceContents(const wchar_t* path, const void* data, DWORD bytes) {
+	std::wstring dir(path);
+	dir.resize(dir.find_last_of(L"\\/") + 1);
+	wchar_t temp[MAX_PATH];
+	if (!GetTempFileNameW(dir.c_str(), L"tmp", 0, temp)) return false;
+	HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, nullptr, TRUNCATE_EXISTING,
+		FILE_ATTRIBUTE_NORMAL, nullptr);
+	bool ok = false;
+	if (file != INVALID_HANDLE_VALUE) {
+		DWORD written = 0;
+		ok = WriteFile(file, data, bytes, &written, nullptr) && written == bytes && FlushFileBuffers(file);
+		if (!CloseHandle(file)) ok = false;
+	}
+	if (ok && MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+	DeleteFileW(temp);
+	return false;
 }
 
-void AllOn() {
-    SetLightState(VK_CAPITAL, true);
-    SetLightState(VK_NUMLOCK, true);
-    SetLightState(VK_SCROLL, true);
+std::wstring EditorText() {
+	std::wstring text(GetWindowTextLengthW(edit) + 1, L'\0');
+	int length = GetWindowTextW(edit, text.data(), static_cast<int>(text.size()));
+	text.resize(length);
+	return text;
 }
 
-// --- 摩斯字典 ---
-const char* GetMorse(char c) {
-    static const char* T[] = { ".-", "-...", "-.-.", "-..", ".", "..-.", "--.", "....", "..", ".---", "-.-", ".-..", "--", "-.", "---", ".--.", "--.-", ".-.", "...", "-", "..-", "...-", ".--", "-..-", "-.--", "--..", ".----","..---","...--","....-",".....","-....","--...","---..","----.","-----" };
-    if (c >= 'A' && c <= 'Z') return T[c - 'A'];
-    if (c >= '0' && c <= '9') return T[c - '0' + 26];
-    if (c == ' ') return " ";
-    return nullptr;
+void Title(HWND window) {
+	SetWindowTextW(window, (L"摩斯闪影  ·  " + name + (dirty ? L" *" : L"")).c_str());
 }
 
-// --- 播放线程 ---
-unsigned __stdcall PlayThread(void* pArgs) {
-    // 【核心改动】在线程启动、发报开始前瞬间记录状态
-    SnapshotLights();
-
-    SetWindowTextW(hBtnToggle, L"STOP (Space)");
-    int len = GetWindowTextLengthA(hEditText);
-    if (len > 0) {
-        char* buffer = (char*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, len + 1);
-        if (buffer) {
-            GetWindowTextA(hEditText, buffer, len + 1);
-            for (int i = 0; i < len && isPlaying; i++) {
-                const char* code = GetMorse((char)toupper((unsigned char)buffer[i]));
-                if (code) {
-                    for (int j = 0; code[j] != '\0' && isPlaying; j++) {
-                        if (code[j] == '.') { AllOn(); Sleep(UNIT); AllOff(); }
-                        else if (code[j] == '-') { AllOn(); Sleep(UNIT * 3); AllOff(); }
-                        else if (code[j] == ' ') { Sleep(UNIT * 4); }
-                        if (isPlaying) Sleep(UNIT);
-                    }
-                    if (isPlaying) Sleep(UNIT * 3);
-                }
-            }
-            HeapFree(GetProcessHeap(), 0, buffer);
-        }
-    }
-
-    isPlaying = false;
-    RestoreSnapshot(); // 发报结束，恢复到刚才记录的状态
-    SetWindowTextW(hBtnToggle, L"START TRANSMISSION (Space)");
-    return 0;
+bool FileDialog(HWND window, bool save) {
+	wchar_t path[MAX_PATH]{};
+	if (save) {
+		SYSTEMTIME t;
+		GetLocalTime(&t);
+		swprintf_s(path, L"Morse-%04d%02d%02d%02d%02d%02d%03d.txt", t.wYear, t.wMonth,
+			t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+	}
+	OPENFILENAMEW ofn{};
+	ofn.lStructSize = sizeof(ofn);
+	ofn.hwndOwner = window;
+	ofn.lpstrFile = path;
+	ofn.nMaxFile = _countof(path);
+	ofn.lpstrFilter = L"文本文件 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0";
+	ofn.lpstrTitle = save ? L"保存报文" : L"打开报文";
+	ofn.lpstrDefExt = L"txt";
+	ofn.Flags = OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+	if (save ? !GetSaveFileNameW(&ofn) : !GetOpenFileNameW(&ofn)) return false;
+	auto error = [window](LPCWSTR reason) {
+		MessageBoxW(window, reason, L"摩斯闪影", MB_ICONERROR);
+		return false;
+	};
+	if (save) {
+		std::string bytes;
+		if (!EncodeLegacy(EditorText(), bytes))
+			return error(L"报文超过 32 MiB 或包含当前系统代码页无法保存的字符。原文件未更改。");
+		if (!ReplaceContents(path, bytes.data(), static_cast<DWORD>(bytes.size())))
+			return error(L"保存失败，请检查文件权限和剩余空间。");
+	} else {
+		std::ifstream file(path, std::ios::binary | std::ios::ate);
+		std::streamoff length = file.tellg();
+		if (length < 0 || length > MaxBytes) return error(L"无法打开文件或文件超过 32 MiB。");
+		std::string bytes(static_cast<size_t>(length), '\0');
+		file.seekg(0);
+		if (!file.read(bytes.data(), length)) return error(L"读取文件失败。");
+		std::wstring text;
+		if (!DecodeLegacy(bytes, text)) return error(L"文件不是有效的本地编码文本。");
+		if (!SetWindowTextW(edit, text.c_str())) return error(L"无法加载报文。");
+	}
+	name = std::wstring(path).substr(std::wstring(path).find_last_of(L"\\/") + 1);
+	dirty = false;
+	Title(window);
+	return true;
 }
 
-// --- 文件操作逻辑 ---
-void DoSaveFile(HWND hwnd) {
-    OPENFILENAMEW ofn = { sizeof(ofn) };
-    wchar_t szFile[MAX_PATH];
-    SYSTEMTIME st; GetLocalTime(&st);
-    swprintf(szFile, MAX_PATH, L"Morse-%04d%02d%02d%02d%02d%02d%03d.txt", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-    ofn.hwndOwner = hwnd; ofn.lpstrFile = szFile; ofn.nMaxFile = sizeof(szFile); ofn.lpstrFilter = L"Text Files\0*.txt\0"; ofn.Flags = OFN_OVERWRITEPROMPT;
-    if (GetSaveFileNameW(&ofn)) {
-        HANDLE hFile = CreateFileW(szFile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hFile != INVALID_HANDLE_VALUE) {
-            int len = GetWindowTextLengthA(hEditText);
-            char* buffer = (char*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, len + 1);
-            if (buffer) { GetWindowTextA(hEditText, buffer, len + 1); WriteFile(hFile, buffer, len, NULL, NULL); HeapFree(GetProcessHeap(), 0, buffer); }
-            CloseHandle(hFile);
-            wcscpy_s(currentFileName, wcsrchr(szFile, L'\\') ? wcsrchr(szFile, L'\\') + 1 : szFile);
-            isDirty = false;
-            wchar_t fullTitle[MAX_PATH + 100]; swprintf(fullTitle, MAX_PATH + 100, L"MorseLighter - [%s]", currentFileName); SetWindowTextW(hwnd, fullTitle);
-        }
-    }
+bool AskToSave(HWND window) {
+	if (!dirty) return true;
+	int choice = MessageBoxW(window, L"要保存当前报文的更改吗？", L"摩斯闪影", MB_YESNOCANCEL | MB_ICONQUESTION);
+	return choice == IDNO || (choice == IDYES && FileDialog(window, true));
 }
 
-bool AskToSave(HWND hwnd) {
-    if (!isDirty) return true;
-    int res = MessageBoxW(hwnd, L"Do you want to save changes?", L"MorseLighter", MB_YESNOCANCEL | MB_ICONQUESTION);
-    if (res == IDYES) { DoSaveFile(hwnd); return !isDirty; }
-    return (res == IDNO);
+bool SetLight(BYTE key, bool on) {
+	if (((GetKeyState(key) & 1) != 0) == on) return true;
+	INPUT events[2]{};
+	for (auto& event : events) {
+		event.type = INPUT_KEYBOARD;
+		event.ki.wVk = key;
+		if (key == VK_NUMLOCK) event.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+	}
+	events[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+	return SendInput(2, events, sizeof(INPUT)) == 2;
 }
 
-// --- 窗口过程 ---
-LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-    switch (uMsg) {
-    case WM_CREATE: {
-        HMENU hMenu = CreateMenu(); HMENU hFileMenu = CreatePopupMenu();
-        AppendMenuW(hFileMenu, MF_STRING, ID_M_OPEN, L"&Open\tCtrl+O");
-        AppendMenuW(hFileMenu, MF_STRING, ID_M_SAVE, L"&Save\tCtrl+S");
-        AppendMenuW(hFileMenu, MF_SEPARATOR, 0, NULL);
-        AppendMenuW(hFileMenu, MF_STRING, ID_M_EXIT, L"E&xit\tCtrl+W");
-        AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hFileMenu, L"&File"); SetMenu(hwnd, hMenu);
-        hEditText = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_VISIBLE | WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 0, 0, 0, 0, hwnd, (HMENU)ID_EDIT_TEXT, NULL, NULL);
-        SendMessage(hEditText, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
-        hBtnToggle = CreateWindowW(L"BUTTON", L"START TRANSMISSION (Space)", WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON, 0, 0, 0, 0, hwnd, (HMENU)ID_BTN_TOGGLE, NULL, NULL);
-        SetWindowTextW(hwnd, L"MorseLighter - [Untitled]");
-        break;
-    }
-    case WM_SIZE: {
-        MoveWindow(hEditText, 10, 10, LOWORD(lParam) - 20, HIWORD(lParam) - 70, TRUE);
-        MoveWindow(hBtnToggle, 10, HIWORD(lParam) - 50, LOWORD(lParam) - 20, 40, TRUE); break;
-    }
-    case WM_COMMAND:
-        if (HIWORD(wParam) == EN_CHANGE && LOWORD(wParam) == ID_EDIT_TEXT) {
-            if (!isDirty) { isDirty = true; wchar_t t[MAX_PATH + 100]; swprintf(t, MAX_PATH + 100, L"MorseLighter - [%s]*", currentFileName); SetWindowTextW(hwnd, t); }
-        }
-        switch (LOWORD(wParam)) {
-        case ID_M_OPEN:
-            if (AskToSave(hwnd)) {
-                OPENFILENAMEW ofn = { sizeof(ofn) }; wchar_t szFile[MAX_PATH] = { 0 };
-                ofn.hwndOwner = hwnd; ofn.lpstrFile = szFile; ofn.nMaxFile = sizeof(szFile); ofn.lpstrFilter = L"Text Files\0*.txt\0"; ofn.Flags = OFN_FILEMUSTEXIST;
-                if (GetOpenFileNameW(&ofn)) {
-                    HANDLE hFile = CreateFileW(szFile, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-                    if (hFile != INVALID_HANDLE_VALUE) {
-                        DWORD size = GetFileSize(hFile, NULL); char* buffer = (char*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size + 1);
-                        ReadFile(hFile, buffer, size, NULL, NULL); SetWindowTextA(hEditText, buffer); HeapFree(GetProcessHeap(), 0, buffer); CloseHandle(hFile);
-                        wcscpy_s(currentFileName, wcsrchr(szFile, L'\\') ? wcsrchr(szFile, L'\\') + 1 : szFile);
-                        isDirty = false; wchar_t ft[MAX_PATH + 100]; swprintf(ft, MAX_PATH + 100, L"MorseLighter - [%s]", currentFileName); SetWindowTextW(hwnd, ft);
-                    }
-                }
-            }
-            break;
-        case ID_M_SAVE: DoSaveFile(hwnd); break;
-        case ID_M_EXIT: PostMessage(hwnd, WM_CLOSE, 0, 0); break;
-        case ID_BTN_TOGGLE:
-            if (!isPlaying) { isPlaying = true; _beginthreadex(NULL, 0, PlayThread, NULL, 0, NULL); }
-            else isPlaying = false;
-            break;
-        }
-        break;
-    case WM_CLOSE: if (AskToSave(hwnd)) DestroyWindow(hwnd); break;
-    case WM_DESTROY:
-        isPlaying = false;
-        // 这里不需要强制恢复了，因为发报线程结束时已经恢复。
-        // 且平时程序不接管灯光，直接退出即可。
-        PostQuitMessage(0);
-        break;
-    default: return DefWindowProcW(hwnd, uMsg, wParam, lParam);
-    }
-    return 0;
+void Stop(HWND window) {
+	if (!playing) return;
+	playing = lit = preparing = false;
+	KillTimer(window, 1);
+	bool restored = true;
+	for (int i = 0; i < 3; ++i) restored &= SetLight(keys[i], snapshot[i]);
+	SendMessageW(edit, EM_SETREADONLY, FALSE, 0);
+	SetWindowTextW(toggle, L"开始发报     Ctrl + Enter");
+	InvalidateRect(toggle, nullptr, FALSE);
+	InvalidateRect(window, nullptr, FALSE);
+	if (!restored) MessageBoxW(window, L"请检查键盘锁定键状态。", L"未能恢复全部指示灯", MB_ICONWARNING);
 }
 
-int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
-    HANDLE hM = CreateMutexW(NULL, TRUE, L"Global\\MorseLighterUniqueMutex");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+void Tick(HWND window) {
+	if (!playing) return;
+	if (preparing) {
+		// Do not synthesize Ctrl+Scroll Lock when started via Ctrl+Enter.
+		if (GetKeyState(VK_CONTROL) & 0x8000) {
+			if (!SetTimer(window, 1, 50, nullptr)) Stop(window);
+			return;
+		}
+		preparing = false;
+		bool ready = true;
+		for (BYTE key : keys) ready &= SetLight(key, false);
+		if (!ready || !SetTimer(window, 1, 150, nullptr)) {
+			Stop(window);
+			MessageBoxW(window, L"无法开始发报。", L"摩斯闪影", MB_ICONERROR);
+		}
+		return;
+	}
+	if (position == message.size()) {
+		Stop(window);
+		return;
+	}
+	KillTimer(window, 1);
+	unsigned units = 1;
+	lit = !lit;
+	if (lit) {
+		units = Morse(message[position])[symbol] == '.' ? 1 : 3;
+	} else if (!Morse(message[position])[++symbol]) {
+		symbol = 0;
+		++position;
+		units = position == message.size() ? 1 : 3;
+		if (position < message.size() && message[position] == L' ') {
+			++position;
+			units = 7;
+		}
+	}
+	bool ok = true;
+	for (BYTE key : keys) ok &= SetLight(key, lit);
+	if (!ok || !SetTimer(window, 1, units * 150, nullptr)) {
+		Stop(window);
+		MessageBoxW(window, L"无法控制键盘灯或启动定时器。", L"发报中断", MB_ICONERROR);
+	}
+	InvalidateRect(window, nullptr, FALSE);
+}
 
-    ACCEL accels[] = { { FCONTROL | FVIRTKEY, 'O', ID_M_OPEN }, { FCONTROL | FVIRTKEY, 'S', ID_M_SAVE }, { FCONTROL | FVIRTKEY, 'W', ID_M_EXIT } };
-    HACCEL hAccel = CreateAcceleratorTable(accels, 3);
+void Start(HWND window) {
+	message = Normalize(EditorText());
+	if (message.empty()) {
+		MessageBoxW(window, L"请先输入英文字母或数字。", L"没有可发送的内容", MB_ICONINFORMATION);
+		SetFocus(edit);
+		return;
+	}
+	for (int i = 0; i < 3; ++i) snapshot[i] = (GetKeyState(keys[i]) & 1) != 0;
+	position = symbol = 0;
+	playing = true;
+	lit = false;
+	SendMessageW(edit, EM_SETREADONLY, TRUE, 0);
+	SetWindowTextW(toggle, L"停止发报     Esc");
+	InvalidateRect(toggle, nullptr, FALSE);
+	SetFocus(toggle);
+	preparing = true;
+	Tick(window);
+	InvalidateRect(window, nullptr, FALSE);
+}
 
-    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = WindowProc; wc.hInstance = hInst; wc.lpszClassName = L"MorseFinalUIClass";
-    wc.hCursor = LoadCursor(NULL, IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1); RegisterClassW(&wc);
-    HWND hwnd = CreateWindowExW(0, L"MorseFinalUIClass", L"MorseLighter", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 450, 400, NULL, NULL, hInst, NULL);
-    ShowWindow(hwnd, nShow);
+void Draw(HDC dc, RECT r) {
+	int w = r.right, h = r.bottom;
+	Panel(dc, r, Background, 0);
+	for (int i = 0; i < 5; ++i) {
+		int height = 5 + (i == 2 ? 13 : i % 2 ? 6 : 0);
+		Panel(dc, {25+i*7,44-height,29+i*7,44+height}, Mint, 2);
+	}
+	Label(dc, {72,20,230,68}, L"摩斯闪影", 25, White, DT_LEFT, FW_BOLD);
+	Panel(dc, {w-130,28,w-24,60}, Surface, 16);
+	Panel(dc, {w-114,40,w-105,49}, lit ? Mint : Muted, 5);
+	Label(dc, {w-100,28,w-32,60}, playing ? L"发报中" : L"待机", 14, lit ? Mint : White);
+	Panel(dc, {24,86,w-24,h-178}, Surface, 16);
+	Label(dc, {42,94,w-150,134}, name + (dirty ? L" *" : L""), 15, Mint, DT_LEFT);
+	Label(dc, {w-150,94,w-44,134}, std::to_wstring(GetWindowTextLengthW(edit)) + L" 字符", 14, Muted, DT_RIGHT);
+	Panel(dc, {42,135,w-42,136}, RGB(54,71,95), 0);
+	Label(dc, {26,h-168,w-24,h-132}, L"仅发送英文字母和数字，空格或换行分词", 14, Muted, DT_LEFT);
+	Label(dc, {26,h-132,w-24,h-94}, L"键盘指示灯", 15, White, DT_LEFT);
+	if (playing && position < message.size()) {
+		auto code = Morse(message[position]);
+		std::wstring preview(1, message[position]);
+		preview += L"    ";
+		for (; *code; ++code) preview += *code == '.' ? L"● " : L"━ ";
+		Label(dc, {121,h-132,w-24,h-94}, preview, 17, lit ? Mint : Muted, DT_RIGHT);
+	} else {
+		Label(dc, {121,h-132,w-24,h-94}, L"发报时会切换锁定键", 14, Muted, DT_RIGHT);
+	}
+}
 
-    MSG msg;
-    while (GetMessage(&msg, NULL, 0, 0)) {
-        if (msg.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000)) {
-            if (msg.wParam == 'A' || msg.wParam == 'a') { if (GetFocus() == hEditText) { SendMessage(hEditText, EM_SETSEL, 0, -1); continue; } }
-        }
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_SPACE && GetFocus() != hEditText) {
-            SendMessage(hwnd, WM_COMMAND, ID_BTN_TOGGLE, 0); continue;
-        }
-        if (!TranslateAccelerator(hwnd, hAccel, &msg)) { TranslateMessage(&msg); DispatchMessage(&msg); }
-    }
-    if (hM) { ReleaseMutex(hM); CloseHandle(hM); }
-    return 0;
+LRESULT CALLBACK WindowProc(HWND window, UINT msg, WPARAM key, LPARAM param) {
+	switch (msg) {
+	case WM_CREATE: {
+		HMENU menu = CreateMenu(), file = CreatePopupMenu();
+		AppendMenuW(file, MF_STRING, Open, L"打开…\tCtrl+O");
+		AppendMenuW(file, MF_STRING, Save, L"另存为…\tCtrl+S");
+		AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+		AppendMenuW(file, MF_STRING, Exit, L"退出\tCtrl+W");
+		AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(file), L"文件");
+		SetMenu(window, menu);
+		editorBrush = CreateSolidBrush(Surface);
+		editorFont = CreateFontW(-20,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
+		edit = CreateWindowW(L"EDIT", L"", WS_VISIBLE | WS_CHILD | WS_TABSTOP | WS_VSCROLL |
+			ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 0,0,0,0,window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(Editor)),nullptr,nullptr);
+		toggle = CreateWindowW(L"BUTTON", L"开始发报     Ctrl + Enter", WS_VISIBLE | WS_CHILD | WS_TABSTOP |
+			BS_OWNERDRAW, 0,0,0,0,window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(Toggle)),nullptr,nullptr);
+		if (!edit || !toggle) return -1;
+		SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(editorFont), TRUE);
+		SendMessageW(edit, EM_SETLIMITTEXT, MaxBytes, 0);
+		Title(window);
+		return 0;
+	}
+	case WM_GETMINMAXINFO:
+		reinterpret_cast<MINMAXINFO*>(param)->ptMinTrackSize = {420,510};
+		return 0;
+	case WM_SIZE:
+		if (key != SIZE_MINIMIZED && edit && toggle) {
+			int w = LOWORD(param), h = HIWORD(param);
+			MoveWindow(edit, 42,152,w-84,h-348,TRUE);
+			MoveWindow(toggle, 24,h-78,w-48,54,TRUE);
+			InvalidateRect(window, nullptr, FALSE);
+		}
+		return 0;
+	case WM_ERASEBKGND: return 1;
+	case WM_PAINT:
+		PaintWindow(window, Draw);
+		return 0;
+	case WM_CTLCOLOREDIT:
+	case WM_CTLCOLORSTATIC: {
+		HDC dc = reinterpret_cast<HDC>(key);
+		SetTextColor(dc, White);
+		SetBkColor(dc, Surface);
+		return reinterpret_cast<LRESULT>(editorBrush);
+	}
+	case WM_DRAWITEM: {
+		auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(param);
+		Panel(item.hDC, item.rcItem, Background, 0);
+		Panel(item.hDC, item.rcItem, item.itemState & ODS_SELECTED ? Muted : playing ? RGB(255,161,136) : Mint);
+		wchar_t caption[64]{};
+		GetWindowTextW(toggle, caption, 64);
+		Label(item.hDC, item.rcItem, caption, 17, Background);
+		if (item.itemState & ODS_FOCUS) DrawFocusRect(item.hDC, &item.rcItem);
+		return TRUE;
+	}
+	case WM_TIMER:
+		if (key == 1) Tick(window);
+		return 0;
+	case WM_COMMAND:
+		switch (LOWORD(key)) {
+		case Editor:
+			if (HIWORD(key) == EN_CHANGE) {
+				dirty = true;
+				Title(window);
+				InvalidateRect(window, nullptr, FALSE);
+			}
+			break;
+		case Toggle:
+			if (playing) Stop(window); else Start(window);
+			break;
+		case Open:
+		case Save:
+			Stop(window);
+			if (LOWORD(key) == Save || AskToSave(window)) FileDialog(window, LOWORD(key) == Save);
+			SetFocus(edit);
+			break;
+		case Exit: PostMessageW(window, WM_CLOSE, 0, 0); break;
+		}
+		return 0;
+	case WM_CLOSE:
+		Stop(window);
+		if (AskToSave(window)) DestroyWindow(window);
+		return 0;
+	case WM_DESTROY:
+		Stop(window);
+		DeleteObject(editorBrush);
+		DeleteObject(editorFont);
+		PostQuitMessage(0);
+		return 0;
+	}
+	return DefWindowProcW(window, msg, key, param);
+}
+} // namespace
+
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
+	HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Global\\MorseLighterUniqueMutex");
+	if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+		if (mutex) CloseHandle(mutex);
+		return 0;
+	}
+	WNDCLASSW wc{};
+	wc.lpfnWndProc = WindowProc;
+	wc.hInstance = instance;
+	wc.lpszClassName = L"MorseFinalUIClass";
+	wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+	if (!RegisterClassW(&wc)) return 1;
+	HWND window = CreateWindowW(wc.lpszClassName, L"摩斯闪影", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+		CW_USEDEFAULT, CW_USEDEFAULT, 580, 590, nullptr, nullptr, instance, nullptr);
+	if (!window) return 1;
+	ShowWindow(window, show);
+	SetFocus(edit);
+	MSG msg{};
+	while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+		if (msg.message == WM_KEYDOWN) {
+			bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+			auto key = msg.wParam;
+			if (ctrl && key == 'A' && GetFocus() == edit) {
+				SendMessageW(edit, EM_SETSEL, 0, -1);
+				continue;
+			}
+			int command = ctrl ? (key == 'O' ? Open : key == 'S' ? Save : key == 'W' ? Exit :
+				key == VK_RETURN ? Toggle : 0) : ((key == VK_ESCAPE && playing) ||
+				(key == VK_RETURN && GetFocus() == toggle) ? Toggle : 0);
+			if (command) {
+				if (!(msg.lParam & 0x40000000)) SendMessageW(window, WM_COMMAND, command, 0);
+				continue;
+			}
+			if (key == VK_TAB && IsDialogMessageW(window, &msg)) continue;
+		}
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
+	}
+	CloseHandle(mutex);
+	return static_cast<int>(msg.wParam);
 }
